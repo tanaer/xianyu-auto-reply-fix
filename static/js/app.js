@@ -17,6 +17,25 @@ let pendingAccountManagementFocusId = '';
 let accountKeywordCache = {};
 let cacheTimestamp = 0;
 const CACHE_DURATION = 30000; // 30秒缓存
+const SHARED_DATA_CACHE_TTL = 2000; // 共享接口短时缓存，减少重复请求
+const sharedDataCache = {
+    cookieDetails: {
+        data: null,
+        expiresAt: 0,
+        promise: null,
+        version: 0
+    },
+    userSettings: {
+        data: null,
+        expiresAt: 0,
+        promise: null,
+        version: 0
+    }
+};
+let isAddingAccount = false;
+let isSavingAccountEdit = false;
+let isSavingThemeSettings = false;
+let isSavingMenuSettings = false;
 
 // 商品列表搜索和分页相关变量
 let allItemsData = []; // 存储所有商品数据
@@ -514,40 +533,34 @@ async function loadDashboard() {
     try {
     toggleLoading(true);
 
-    // 获取账号列表
-    const cookiesResponse = await fetch(`${apiBase}/cookies/details`, {
-        headers: {
-        'Authorization': `Bearer ${authToken}`
-        }
-    });
+    const cookiesPromise = loadCookieDetailsData();
+    const itemsCountPromise = loadItemsCount();
+    const orderMetricsPromise = loadOrderDashboardMetrics();
+    const salesSummaryPromise = loadSalesSummary();
+    const salesChartPromise = loadSalesChart('week');
+    const deliveryLogsPromise = loadDashboardDeliveryLogs();
 
-    if (cookiesResponse.ok) {
-        const cookiesData = await cookiesResponse.json();
+    const cookiesData = await cookiesPromise;
+    const [accountsWithKeywords, totalItems] = await Promise.all([
+        enrichDashboardAccounts(cookiesData),
+        itemsCountPromise
+    ]);
 
-        const accountsWithKeywords = await enrichDashboardAccounts(cookiesData);
+    dashboardData.accounts = accountsWithKeywords;
+    dashboardData.totalKeywords = accountsWithKeywords.reduce((sum, account) => {
+    const isEnabled = account.enabled === undefined ? true : account.enabled;
+    return sum + (isEnabled ? (account.keywordCount || 0) : 0);
+    }, 0);
 
-        dashboardData.accounts = accountsWithKeywords;
-        dashboardData.totalKeywords = accountsWithKeywords.reduce((sum, account) => {
-        const isEnabled = account.enabled === undefined ? true : account.enabled;
-        return sum + (isEnabled ? (account.keywordCount || 0) : 0);
-        }, 0);
+    // 更新仪表盘显示
+    renderDashboardAccountOverview(accountsWithKeywords, totalItems);
 
-        // 加载商品总数
-        const totalItems = await loadItemsCount();
-
-        // 加载订单看板数据
-        const orderMetrics = await loadOrderDashboardMetrics();
-
-        // 加载销售额摘要数据
-        await loadSalesSummary();
-
-        // 加载销售额图表数据（默认显示最近1周）
-        await loadSalesChart('week');
-
-        // 更新仪表盘显示
-        renderDashboardAccountOverview(accountsWithKeywords, totalItems);
-        await loadDashboardDeliveryLogs();
-    }
+    await Promise.all([
+        orderMetricsPromise,
+        salesSummaryPromise,
+        salesChartPromise,
+        deliveryLogsPromise
+    ]);
     } catch (error) {
     console.error('加载仪表盘数据失败:', error);
     showToast('加载仪表盘数据失败', 'danger');
@@ -1487,15 +1500,7 @@ async function refreshAccountList() {
     try {
     toggleLoading(true);
 
-    // 获取账号列表
-    const response = await fetch(`${apiBase}/cookies/details`, {
-        headers: {
-        'Authorization': `Bearer ${authToken}`
-        }
-    });
-
-    if (response.ok) {
-        const accounts = await response.json();
+    const accounts = await loadCookieDetailsData();
         const select = document.getElementById('accountSelect');
         select.innerHTML = '<option value="">🔍 请选择一个账号开始配置...</option>';
 
@@ -1602,9 +1607,6 @@ async function refreshAccountList() {
         }
 
         console.log('账号列表刷新完成，关键词统计:', accountsWithKeywords.map(a => ({id: a.id, keywords: a.keywordCount})));
-    } else {
-        showToast('获取账号列表失败', 'danger');
-    }
     } catch (error) {
     console.error('刷新账号列表失败:', error);
     showToast('刷新账号列表失败', 'danger');
@@ -1663,20 +1665,11 @@ async function loadAccountKeywords() {
     toggleLoading(true);
     currentCookieId = accountId;
 
-    // 获取账号详情以检查状态
-    const accountResponse = await fetch(`${apiBase}/cookies/details`, {
-        headers: {
-        'Authorization': `Bearer ${authToken}`
-        }
-    });
-
     let accountStatus = true; // 默认启用
-    if (accountResponse.ok) {
-        const accounts = await accountResponse.json();
-        const currentAccount = accounts.find(acc => acc.id === accountId);
-        accountStatus = currentAccount ? (currentAccount.enabled === undefined ? true : currentAccount.enabled) : true;
-        console.log(`加载关键词时账号 ${accountId} 状态: enabled=${currentAccount?.enabled}, accountStatus=${accountStatus}`); // 调试信息
-    }
+    const accounts = await loadCookieDetailsData();
+    const currentAccount = accounts.find(acc => acc.id === accountId);
+    accountStatus = currentAccount ? (currentAccount.enabled === undefined ? true : currentAccount.enabled) : true;
+    console.log(`加载关键词时账号 ${accountId} 状态: enabled=${currentAccount?.enabled}, accountStatus=${accountStatus}`); // 调试信息
 
     const response = await fetch(`${apiBase}/keywords-with-item-id/${accountId}`, {
         headers: {
@@ -2675,6 +2668,126 @@ async function fetchJSON(url, opts = {}) {
     }
 }
 
+async function fetchJSONSilently(url, opts = {}) {
+    if (authToken) {
+        opts.headers = opts.headers || {};
+        opts.headers['Authorization'] = `Bearer ${authToken}`;
+    }
+
+    const res = await fetch(url, opts);
+    if (res.status === 401) {
+        localStorage.removeItem('auth_token');
+        window.location.href = '/';
+        return;
+    }
+
+    if (!res.ok) {
+        let errorMessage = `HTTP ${res.status}`;
+        try {
+            const errorText = await res.text();
+            if (errorText) {
+                try {
+                    const errorJson = JSON.parse(errorText);
+                    errorMessage = errorJson.detail || errorJson.message || errorText;
+                } catch {
+                    errorMessage = errorText;
+                }
+            }
+        } catch {
+            errorMessage = `HTTP ${res.status} ${res.statusText}`;
+        }
+        throw new Error(errorMessage);
+    }
+
+    return await res.json();
+}
+
+function invalidateSharedDataCache(cacheKey) {
+    const cacheEntry = sharedDataCache[cacheKey];
+    if (!cacheEntry) return;
+
+    // 递增版本号，阻止旧请求在失效后把过期数据重新写回缓存
+    cacheEntry.version += 1;
+    cacheEntry.data = null;
+    cacheEntry.expiresAt = 0;
+    cacheEntry.promise = null;
+}
+
+function invalidateCookieDetailsCache() {
+    invalidateSharedDataCache('cookieDetails');
+}
+
+function invalidateUserSettingsCache() {
+    invalidateSharedDataCache('userSettings');
+}
+
+async function loadCachedSharedData(cacheKey, url, { forceRefresh = false, ttl = SHARED_DATA_CACHE_TTL } = {}) {
+    const cacheEntry = sharedDataCache[cacheKey];
+    if (!cacheEntry) {
+        return await fetchJSONSilently(url);
+    }
+
+    const now = Date.now();
+    if (!forceRefresh && cacheEntry.data && cacheEntry.expiresAt > now) {
+        return cacheEntry.data;
+    }
+
+    if (!forceRefresh && cacheEntry.promise) {
+        return await cacheEntry.promise;
+    }
+
+    const requestVersion = cacheEntry.version + 1;
+    cacheEntry.version = requestVersion;
+
+    let requestPromise = null;
+    requestPromise = fetchJSONSilently(url)
+        .then((data) => {
+            if (cacheEntry.version === requestVersion) {
+                cacheEntry.data = data;
+                cacheEntry.expiresAt = Date.now() + ttl;
+            }
+            return data;
+        })
+        .finally(() => {
+            if (cacheEntry.promise === requestPromise) {
+                cacheEntry.promise = null;
+            }
+        });
+
+    cacheEntry.promise = requestPromise;
+    return await requestPromise;
+}
+
+async function loadCookieDetailsData(options = {}) {
+    return await loadCachedSharedData('cookieDetails', `${apiBase}/cookies/details`, options);
+}
+
+async function loadUserSettingsData(options = {}) {
+    return await loadCachedSharedData('userSettings', `${apiBase}/user-settings`, options);
+}
+
+function setButtonBusy(button, busy, busyHtml) {
+    if (!button) return;
+
+    if (!button.dataset.originalHtml) {
+        button.dataset.originalHtml = button.innerHTML;
+    }
+
+    button.disabled = busy;
+    if (busy && busyHtml) {
+        button.innerHTML = busyHtml;
+    }
+
+    if (!busy && button.dataset.originalHtml) {
+        button.innerHTML = button.dataset.originalHtml;
+    }
+}
+
+function setMenuSettingsButtonsBusy(busy) {
+    setButtonBusy(document.getElementById('saveMenuSettingsBtn'), busy, '<i class="bi bi-hourglass-split me-1"></i>保存中...');
+    setButtonBusy(document.getElementById('resetMenuSettingsBtn'), busy, '<i class="bi bi-hourglass-split me-1"></i>处理中...');
+}
+
 // ================================
 // 【账号管理菜单】相关功能
 // ================================
@@ -2686,7 +2799,7 @@ async function loadCookies() {
     const tbody = document.querySelector('#cookieTable tbody');
     tbody.innerHTML = '';
 
-    const cookieDetails = await fetchJSON(apiBase + '/cookies/details');
+    const cookieDetails = await loadCookieDetailsData();
 
     if (cookieDetails.length === 0) {
         tbody.innerHTML = `
@@ -3000,6 +3113,7 @@ async function refreshRealCookie(cookieId) {
         const result = await response.json();
 
         if (result.success) {
+            invalidateCookieDetailsCache();
             showToast(`账号 "${cookieId}" 真实Cookie刷新成功`, 'success');
             // 刷新账号列表以显示更新后的cookie
             loadCookies();
@@ -3113,6 +3227,7 @@ async function delCookie(id) {
 
     try {
     await fetchJSON(apiBase + `/cookies/${id}`, { method: 'DELETE' });
+    invalidateCookieDetailsCache();
     showToast(`账号 "${id}" 已删除`, 'success');
     loadCookies();
     } catch (err) {
@@ -3198,6 +3313,8 @@ function toggleProxyFields() {
 
 // 保存账号编辑
 async function saveAccountEdit() {
+    if (isSavingAccountEdit) return;
+
     const id = document.getElementById('accountEditId').value;
     const cookie = document.getElementById('editAccountCookie').value.trim();
     const username = document.getElementById('editAccountUsername').value.trim();
@@ -3229,6 +3346,9 @@ async function saveAccountEdit() {
     }
     
     try {
+        const saveButton = document.getElementById('saveAccountEditBtn');
+        isSavingAccountEdit = true;
+        setButtonBusy(saveButton, true, '<i class="bi bi-hourglass-split me-1"></i>保存中...');
         toggleLoading(true);
         
         // 保存账号基本信息
@@ -3256,6 +3376,7 @@ async function saveAccountEdit() {
             })
         });
         
+        invalidateCookieDetailsCache();
         showToast(`账号 "${id}" 信息已更新`, 'success');
         
         // 关闭模态框
@@ -3263,11 +3384,13 @@ async function saveAccountEdit() {
         modal.hide();
         
         // 重新加载账号列表
-        loadCookies();
+        await loadCookies();
     } catch (err) {
         console.error('保存账号信息失败:', err);
         showToast(`保存失败: ${err.message || '未知错误'}`, 'danger');
     } finally {
+        isSavingAccountEdit = false;
+        setButtonBusy(document.getElementById('saveAccountEditBtn'), false);
         toggleLoading(false);
     }
 }
@@ -3294,6 +3417,7 @@ async function saveCookieInline(id) {
         })
     });
 
+    invalidateCookieDetailsCache();
     showToast(`账号 "${id}" Cookie已更新`, 'success');
     loadCookies(); // 重新加载列表
 
@@ -3353,6 +3477,7 @@ async function toggleAccountStatus(accountId, enabled) {
 
         // 清除相关缓存，确保数据一致性
         clearKeywordCache();
+        invalidateCookieDetailsCache();
 
         // 更新界面显示
         updateAccountRowStatus(accountId, enabled);
@@ -3452,6 +3577,7 @@ async function toggleAutoConfirm(accountId, enabled) {
         showToast(result.message, 'success');
 
         // 更新界面显示
+        invalidateCookieDetailsCache();
         updateAutoConfirmRowStatus(accountId, enabled);
     } else {
         const error = await response.json();
@@ -3519,6 +3645,7 @@ async function toggleAutoComment(accountId, enabled) {
             showToast(result.message, 'success');
 
             // 更新界面显示
+            invalidateCookieDetailsCache();
             updateAutoCommentRowStatus(accountId, enabled);
         } else {
             const error = await response.json();
@@ -4037,24 +4164,33 @@ document.addEventListener('DOMContentLoaded', async () => {
     // 添加Cookie表单提交
     document.getElementById('addForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (isAddingAccount) return;
+
     const id = document.getElementById('cookieId').value.trim();
     const value = document.getElementById('cookieValue').value.trim();
+    const submitButton = document.getElementById('addAccountSubmitBtn');
 
     if (!id || !value) return;
 
     try {
+        isAddingAccount = true;
+        setButtonBusy(submitButton, true, '<i class="bi bi-hourglass-split me-1"></i>添加中...');
         await fetchJSON(apiBase + '/cookies', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, value })
         });
 
+        invalidateCookieDetailsCache();
         document.getElementById('cookieId').value = '';
         document.getElementById('cookieValue').value = '';
         showToast(`账号 "${id}" 添加成功`);
-        loadCookies();
+        await loadCookies();
     } catch (err) {
         // 错误已在fetchJSON中处理
+    } finally {
+        isAddingAccount = false;
+        setButtonBusy(submitButton, false);
     }
     });
 
@@ -7636,27 +7772,19 @@ async function deleteDeliveryRule(ruleId) {
 // 加载用户设置
 async function loadUserSettings() {
     try {
-        const response = await fetch(`${apiBase}/user-settings`, {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
-            }
-        });
+        const settings = await loadUserSettingsData();
 
-        if (response.ok) {
-            const settings = await response.json();
-
-            // 设置主题颜色
-            if (settings.theme_color && settings.theme_color.value) {
-                const color = settings.theme_color.value;
-                const picker = document.getElementById('themeColorPicker');
-                const hex = document.getElementById('themeColorHex');
-                if (picker) picker.value = color;
-                if (hex) hex.value = color;
-                applyThemeColor(color);
-                updatePresetSelection(color);
-            } else {
-                localStorage.removeItem('themeColor');
-            }
+        // 设置主题颜色
+        if (settings.theme_color && settings.theme_color.value) {
+            const color = settings.theme_color.value;
+            const picker = document.getElementById('themeColorPicker');
+            const hex = document.getElementById('themeColorHex');
+            if (picker) picker.value = color;
+            if (hex) hex.value = color;
+            applyThemeColor(color);
+            updatePresetSelection(color);
+        } else {
+            localStorage.removeItem('themeColor');
         }
     } catch (error) {
         console.error('加载用户设置失败:', error);
@@ -7864,6 +7992,8 @@ function getCurrentMenuOrder() {
 
 // 保存菜单设置（包括顺序和显示/隐藏）
 async function saveMenuSettings() {
+    if (isSavingMenuSettings) return;
+
     // 获取显示/隐藏设置
     const visibility = {};
     DEFAULT_MENU_ITEMS.forEach(item => {
@@ -7879,31 +8009,38 @@ async function saveMenuSettings() {
     const order = getCurrentMenuOrder();
 
     try {
-        // 保存显示设置
-        await fetch(`${apiBase}/user-settings/menu_visibility`, {
-            method: 'PUT',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                value: JSON.stringify(visibility),
-                description: '菜单显示设置'
-            })
-        });
+        isSavingMenuSettings = true;
+        setMenuSettingsButtonsBusy(true);
+        invalidateUserSettingsCache();
 
-        // 保存顺序设置
-        await fetch(`${apiBase}/user-settings/menu_order`, {
-            method: 'PUT',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                value: JSON.stringify(order),
-                description: '菜单顺序设置'
+        const [visibilityResponse, orderResponse] = await Promise.all([
+            fetch(`${apiBase}/user-settings/menu_visibility`, {
+                method: 'PUT',
+                headers: {
+                    'Authorization': `Bearer ${authToken}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    value: JSON.stringify(visibility),
+                    description: '菜单显示设置'
+                })
+            }),
+            fetch(`${apiBase}/user-settings/menu_order`, {
+                method: 'PUT',
+                headers: {
+                    'Authorization': `Bearer ${authToken}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    value: JSON.stringify(order),
+                    description: '菜单顺序设置'
+                })
             })
-        });
+        ]);
+
+        if (!visibilityResponse.ok || !orderResponse.ok) {
+            throw new Error('保存菜单设置失败');
+        }
 
         menuSettings = visibility;
         menuOrder = order;
@@ -7912,37 +8049,50 @@ async function saveMenuSettings() {
     } catch (error) {
         console.error('保存菜单设置失败:', error);
         showToast('保存菜单设置失败', 'danger');
+    } finally {
+        isSavingMenuSettings = false;
+        invalidateUserSettingsCache();
+        setMenuSettingsButtonsBusy(false);
     }
 }
 
 // 重置菜单设置
 async function resetMenuSettings() {
-    try {
-        // 重置显示设置
-        await fetch(`${apiBase}/user-settings/menu_visibility`, {
-            method: 'PUT',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                value: JSON.stringify({}),
-                description: '菜单显示设置'
-            })
-        });
+    if (isSavingMenuSettings) return;
 
-        // 重置顺序设置
-        await fetch(`${apiBase}/user-settings/menu_order`, {
-            method: 'PUT',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                value: JSON.stringify([]),
-                description: '菜单顺序设置'
+    try {
+        isSavingMenuSettings = true;
+        setMenuSettingsButtonsBusy(true);
+        invalidateUserSettingsCache();
+
+        const [visibilityResponse, orderResponse] = await Promise.all([
+            fetch(`${apiBase}/user-settings/menu_visibility`, {
+                method: 'PUT',
+                headers: {
+                    'Authorization': `Bearer ${authToken}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    value: JSON.stringify({}),
+                    description: '菜单显示设置'
+                })
+            }),
+            fetch(`${apiBase}/user-settings/menu_order`, {
+                method: 'PUT',
+                headers: {
+                    'Authorization': `Bearer ${authToken}`,
+                    'Content-Type': 'application/json'
+                },
+                body: JSON.stringify({
+                    value: JSON.stringify([]),
+                    description: '菜单顺序设置'
+                })
             })
-        });
+        ]);
+
+        if (!visibilityResponse.ok || !orderResponse.ok) {
+            throw new Error('重置菜单设置失败');
+        }
 
         menuSettings = {};
         menuOrder = [];
@@ -7954,6 +8104,10 @@ async function resetMenuSettings() {
     } catch (error) {
         console.error('重置菜单设置失败:', error);
         showToast('重置菜单设置失败', 'danger');
+    } finally {
+        isSavingMenuSettings = false;
+        invalidateUserSettingsCache();
+        setMenuSettingsButtonsBusy(false);
     }
 }
 
@@ -8009,35 +8163,27 @@ function applyMenuVisibility() {
 // 加载菜单设置
 async function loadMenuSettings() {
     try {
-        const response = await fetch(`${apiBase}/user-settings`, {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
+        const settings = await loadUserSettingsData();
+
+        // 加载显示设置
+        if (settings.menu_visibility && settings.menu_visibility.value) {
+            try {
+                menuSettings = JSON.parse(settings.menu_visibility.value);
+            } catch (e) {
+                menuSettings = {};
             }
-        });
-
-        if (response.ok) {
-            const settings = await response.json();
-
-            // 加载显示设置
-            if (settings.menu_visibility && settings.menu_visibility.value) {
-                try {
-                    menuSettings = JSON.parse(settings.menu_visibility.value);
-                } catch (e) {
-                    menuSettings = {};
-                }
-            }
-
-            // 加载顺序设置
-            if (settings.menu_order && settings.menu_order.value) {
-                try {
-                    menuOrder = JSON.parse(settings.menu_order.value);
-                } catch (e) {
-                    menuOrder = [];
-                }
-            }
-
-            applyMenuSettings();
         }
+
+        // 加载顺序设置
+        if (settings.menu_order && settings.menu_order.value) {
+            try {
+                menuOrder = JSON.parse(settings.menu_order.value);
+            } catch (e) {
+                menuOrder = [];
+            }
+        }
+
+        applyMenuSettings();
     } catch (error) {
         console.error('加载菜单设置失败:', error);
     }
@@ -8080,11 +8226,17 @@ document.addEventListener('DOMContentLoaded', function() {
     if (themeForm) {
         themeForm.addEventListener('submit', async function(e) {
             e.preventDefault();
+            if (isSavingThemeSettings) return;
 
             const themeColor = document.getElementById('themeColorHex')?.value || '#4f46e5';
+            const saveButton = document.getElementById('saveThemeSettingsBtn');
 
             try {
-                await fetch(`${apiBase}/user-settings/theme_color`, {
+                isSavingThemeSettings = true;
+                setButtonBusy(saveButton, true, '<i class="bi bi-hourglass-split me-1"></i>保存中...');
+                invalidateUserSettingsCache();
+
+                const response = await fetch(`${apiBase}/user-settings/theme_color`, {
                     method: 'PUT',
                     headers: {
                         'Authorization': `Bearer ${authToken}`,
@@ -8096,11 +8248,19 @@ document.addEventListener('DOMContentLoaded', function() {
                     })
                 });
 
+                if (!response.ok) {
+                    throw new Error('主题设置保存失败');
+                }
+
                 applyThemeColor(themeColor);
                 showToast('主题设置保存成功', 'success');
             } catch (error) {
                 console.error('主题设置失败:', error);
                 showToast('主题设置失败', 'danger');
+            } finally {
+                isSavingThemeSettings = false;
+                invalidateUserSettingsCache();
+                setButtonBusy(saveButton, false);
             }
         });
     }
@@ -8604,14 +8764,7 @@ async function refreshItemsData() {
 // 加载Cookie筛选选项
 async function loadCookieFilter(id) {
     try {
-    const response = await fetch(`${apiBase}/cookies/details`, {
-        headers: {
-        'Authorization': `Bearer ${authToken}`
-        }
-    });
-
-    if (response.ok) {
-        const accounts = await response.json();
+        const accounts = await loadCookieDetailsData();
         const select = document.getElementById(id);
 
         // 保存当前选择的值
@@ -8670,7 +8823,6 @@ async function loadCookieFilter(id) {
         if (currentValue) {
         select.value = currentValue;
         }
-    }
     } catch (error) {
     console.error('加载Cookie列表失败:', error);
     showToast('加载账号列表失败', 'danger');
@@ -9447,14 +9599,7 @@ async function refreshItemsReplayData() {
 // 加载Cookie筛选选项添加弹框中使用
 async function loadCookieFilterPlus(id) {
     try {
-    const response = await fetch(`${apiBase}/cookies/details`, {
-        headers: {
-        'Authorization': `Bearer ${authToken}`
-        }
-    });
-
-    if (response.ok) {
-        const accounts = await response.json();
+        const accounts = await loadCookieDetailsData();
         const select = document.getElementById(id);
 
         // 保存当前选择的值
@@ -9513,7 +9658,6 @@ async function loadCookieFilterPlus(id) {
         if (currentValue) {
         select.value = currentValue;
         }
-    }
     } catch (error) {
     console.error('加载Cookie列表失败:', error);
     showToast('加载账号列表失败', 'danger');
@@ -10357,12 +10501,7 @@ async function loadRefreshCookieAccountList() {
     select.innerHTML = '<option value="">请选择账号...</option>';
 
     try {
-        const response = await fetch(`${apiBase}/cookies/details`, {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
-            }
-        });
-        const data = await response.json();
+        const data = await loadCookieDetailsData();
 
         if (data && data.length > 0) {
             data.forEach(cookie => {
@@ -10893,18 +11032,24 @@ function resetQRCodeVerificationState() {
 
 // 显示扫码登录模态框
 function showQRCodeLogin() {
-    const modal = new bootstrap.Modal(document.getElementById('qrCodeLoginModal'));
-    modal.show();
+    const modalElement = document.getElementById('qrCodeLoginModal');
+    if (!modalElement) return;
 
-    // 模态框显示后生成二维码
-    modal._element.addEventListener('shown.bs.modal', function () {
-    generateQRCode();
+    if (!modalElement.dataset.qrEventsBound) {
+    modalElement.addEventListener('shown.bs.modal', function () {
+        generateQRCode();
     });
 
     // 模态框关闭时清理定时器
-    modal._element.addEventListener('hidden.bs.modal', function () {
-    clearQRCodeCheck();
+    modalElement.addEventListener('hidden.bs.modal', function () {
+        clearQRCodeCheck();
     });
+
+    modalElement.dataset.qrEventsBound = 'true';
+    }
+
+    const modal = bootstrap.Modal.getOrCreateInstance(modalElement);
+    modal.show();
 }
 
 // 刷新二维码（兼容旧函数名）
@@ -11058,7 +11203,13 @@ async function checkQRCodeStatus() {
             document.getElementById('statusText').textContent = '登录已完成';
             document.getElementById('statusSpinner').style.display = 'none';
             clearQRCodeCheck();
-            showToast('该扫码会话已处理完成', 'info');
+            if (data.account_info) {
+            handleQRCodeSuccess(data);
+            } else {
+            showToast('该扫码会话已处理完成，正在刷新账号列表', 'info');
+            invalidateCookieDetailsCache();
+            loadCookies();
+            }
             break;
         }
     }
@@ -11237,6 +11388,7 @@ function handleQRCodeSuccess(data) {
         modal.hide();
 
         // 刷新账号列表
+        invalidateCookieDetailsCache();
         loadCookies();
     }, 3000); // 延长显示时间以便用户看到详细信息
     }
@@ -11744,6 +11896,7 @@ function editRemark(cookieId, currentRemark) {
             });
 
             if (response.ok) {
+                invalidateCookieDetailsCache();
                 // 更新显示
                 remarkCell.innerHTML = `
                     <span class="remark-display" onclick="editRemark('${cookieId}', '${newRemark.replace(/'/g, '&#39;')}')" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
@@ -11867,6 +12020,7 @@ function editPauseDuration(cookieId, currentDuration) {
             });
 
             if (response.ok) {
+                invalidateCookieDetailsCache();
                 // 更新显示
                 pauseCell.innerHTML = `
                     <span class="pause-duration-display" onclick="editPauseDuration('${cookieId}', ${newDuration})" title="点击编辑暂停时间" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
@@ -17344,31 +17498,21 @@ async function loadImAccountList() {
         if (usernameEl) usernameEl.textContent = '-';
         if (passwordEl) passwordEl.textContent = '-';
 
-        const response = await fetch(`${apiBase}/cookies/details`, {
-            headers: {
-                'Authorization': `Bearer ${authToken}`
-            }
-        });
+        const data = await loadCookieDetailsData();
+        imAccountsData = data || [];
 
-        if (response.ok) {
-            const data = await response.json();
-            imAccountsData = data || [];
+        const select = document.getElementById('imAccountSelect');
+        if (select) {
+            select.innerHTML = '<option value="">-- 选择账号 --</option>';
 
-            const select = document.getElementById('imAccountSelect');
-            if (select) {
-                select.innerHTML = '<option value="">-- 选择账号 --</option>';
-
-                imAccountsData.forEach(account => {
-                    const option = document.createElement('option');
-                    option.value = account.id;
-                    option.textContent = account.id;
-                    // 仅缓存非敏感账号信息，敏感字段按需拉取
-                    option.dataset.username = account.username || '';
-                    select.appendChild(option);
-                });
-            }
-        } else {
-            console.error('加载IM账号列表失败:', response.status);
+            imAccountsData.forEach(account => {
+                const option = document.createElement('option');
+                option.value = account.id;
+                option.textContent = account.id;
+                // 仅缓存非敏感账号信息，敏感字段按需拉取
+                option.dataset.username = account.username || '';
+                select.appendChild(option);
+            });
         }
     } catch (error) {
         console.error('加载IM账号列表失败:', error);

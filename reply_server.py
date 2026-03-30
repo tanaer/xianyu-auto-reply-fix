@@ -850,7 +850,8 @@ async def health_check():
 
         # 获取系统状态
         import psutil
-        cpu_percent = psutil.cpu_percent(interval=1)
+        # 使用非阻塞采样，避免健康检查请求阻塞事件循环 1 秒
+        cpu_percent = psutil.cpu_percent(interval=None)
         memory_info = psutil.virtual_memory()
 
         status = {
@@ -3230,7 +3231,11 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
             if record['processed']:
                 log_with_user('debug', f"扫码登录session {session_id} 已处理过，直接返回", current_user)
                 # 返回简单的成功状态，避免重复处理
-                return {'status': 'already_processed', 'message': '该会话已处理完成'}
+                return {
+                    'status': 'already_processed',
+                    'message': '该会话已处理完成',
+                    'account_info': record.get('account_info')
+                }
 
         # 获取该session的锁
         session_lock = qr_check_locks[session_id]
@@ -3244,7 +3249,11 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
             # 再次检查是否已处理（双重检查）
             if session_id in qr_check_processed and qr_check_processed[session_id]['processed']:
                 log_with_user('debug', f"扫码登录session {session_id} 在获取锁后发现已处理，直接返回", current_user)
-                return {'status': 'already_processed', 'message': '该会话已处理完成'}
+                return {
+                    'status': 'already_processed',
+                    'message': '该会话已处理完成',
+                    'account_info': qr_check_processed[session_id].get('account_info')
+                }
 
             # 清理过期会话
             qr_login_manager.cleanup_expired_sessions()
@@ -3270,7 +3279,8 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
                     # 标记该session已处理
                     qr_check_processed[session_id] = {
                         'processed': True,
-                        'timestamp': time.time()
+                        'timestamp': time.time(),
+                        'account_info': account_info
                     }
 
             return status_info
@@ -3410,8 +3420,7 @@ async def process_qr_login_cookies(cookies: str, unb: str, current_user: Dict[st
                             warning_message = "真实Cookie和Token已获取，但任务管理器未初始化，未启动账号任务"
                             log_with_user('warning', f"{warning_message}: {account_id}", current_user)
                         if is_new_account:
-                            db_manager.delete_cookie(account_id)
-                            log_with_user('warning', f"扫码登录未完成切换，已删除临时创建的新账号记录: {account_id}", current_user)
+                            log_with_user('warning', f"扫码登录未完成切换，但已保留新账号记录供后续手动处理: {account_id}", current_user)
                         elif previous_cookie_value:
                             db_manager.update_cookie_account_info(account_id, cookie_value=previous_cookie_value)
                             log_with_user('warning', f"扫码登录未完成切换，已回滚现有账号Cookie: {account_id}", current_user)
