@@ -2,7 +2,7 @@ from fastapi import FastAPI, HTTPException, Depends, status, UploadFile, File, F
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Tuple, Optional, Dict, Any
 from pathlib import Path
 from urllib.parse import unquote
@@ -2122,7 +2122,8 @@ class NotificationChannelUpdate(BaseModel):
 
 
 class MessageNotificationIn(BaseModel):
-    channel_id: int
+    channel_ids: List[int] = Field(default_factory=list)
+    channel_id: Optional[int] = None
     enabled: bool = True
 
 
@@ -3950,7 +3951,7 @@ def get_account_notifications(cid: str, current_user: Dict[str, Any] = Depends(g
 @app.post('/message-notifications/{cid}')
 def set_message_notification(cid: str, notification_data: MessageNotificationIn, current_user: Dict[str, Any] = Depends(get_current_user)):
     """设置账号的消息通知"""
-    from db_manager import db_manager
+    from db_manager import db_manager, normalize_message_notification_channel_ids
     try:
         # 检查cookie是否属于当前用户
         user_id = current_user['user_id']
@@ -3959,12 +3960,18 @@ def set_message_notification(cid: str, notification_data: MessageNotificationIn,
         if cid not in user_cookies:
             raise HTTPException(status_code=403, detail="无权限操作该Cookie")
 
-        # 检查通知渠道是否存在
-        channel = db_manager.get_notification_channel(notification_data.channel_id, user_id=user_id)
-        if not channel:
-            raise HTTPException(status_code=404, detail='通知渠道不存在')
+        channel_ids = normalize_message_notification_channel_ids(
+            channel_ids=notification_data.channel_ids,
+            channel_id=notification_data.channel_id
+        )
 
-        success = db_manager.set_message_notification(cid, notification_data.channel_id, notification_data.enabled)
+        # 保存前先校验所有渠道都属于当前用户
+        for channel_id in channel_ids:
+            channel = db_manager.get_notification_channel(channel_id, user_id=user_id)
+            if not channel:
+                raise HTTPException(status_code=404, detail=f'通知渠道不存在: {channel_id}')
+
+        success = db_manager.replace_account_notifications(cid, channel_ids, notification_data.enabled)
         if success:
             return {'msg': 'message notification set'}
         else:

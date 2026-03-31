@@ -535,6 +535,7 @@ fix_*.py
 test_*.py
 check_*.py
 debug_*.py
+!tests/message_notification_bindings_test.py
 
 # 数据导出文件（避免提交用户数据）
 export_*.xlsx

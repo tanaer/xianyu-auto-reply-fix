@@ -5948,6 +5948,62 @@ function renderMessageNotifications(accounts, notifications) {
     });
 }
 
+function getNotificationChannelDisplayText(channel) {
+    const channelConfig = channel.config || '';
+    const shortConfig = channelConfig.length > 80 ? `${channelConfig.slice(0, 77)}...` : channelConfig;
+    return `${channel.type}${shortConfig ? ` - ${shortConfig}` : ''}`;
+}
+
+function renderNotificationChannelBindings(channels, currentNotifications) {
+    const container = document.getElementById('notificationChannelsContainer');
+    container.innerHTML = '';
+
+    const enabledChannels = channels.filter(channel => channel.enabled);
+    if (enabledChannels.length === 0) {
+    container.innerHTML = '<div class="text-muted small">暂无可绑定的通知渠道</div>';
+    return;
+    }
+
+    const selectedChannelIds = new Set(currentNotifications.map(notification => notification.channel_id));
+
+    enabledChannels.forEach(channel => {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'form-check mb-2';
+
+    const input = document.createElement('input');
+    input.className = 'form-check-input';
+    input.type = 'checkbox';
+    input.name = 'notificationChannels';
+    input.value = String(channel.id);
+    input.id = `notificationChannel_${channel.id}`;
+    input.checked = selectedChannelIds.has(channel.id);
+
+    const label = document.createElement('label');
+    label.className = 'form-check-label w-100';
+    label.htmlFor = input.id;
+
+    const title = document.createElement('div');
+    title.className = 'fw-medium';
+    title.textContent = channel.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'text-muted small';
+    meta.textContent = getNotificationChannelDisplayText(channel);
+
+    label.appendChild(title);
+    label.appendChild(meta);
+    wrapper.appendChild(input);
+    wrapper.appendChild(label);
+    container.appendChild(wrapper);
+    });
+}
+
+function getSelectedNotificationChannelIds() {
+    return Array.from(document.querySelectorAll('input[name="notificationChannels"]:checked'))
+    .map(input => parseInt(input.value, 10))
+    .filter(channelId => Number.isInteger(channelId) && channelId > 0);
+}
+
 // 配置账号通知
 async function configAccountNotification(accountId) {
     try {
@@ -5969,6 +6025,11 @@ async function configAccountNotification(accountId) {
         return;
     }
 
+    if (!channels.some(channel => channel.enabled)) {
+        showToast('请先启用至少一个通知渠道', 'warning');
+        return;
+    }
+
     // 获取当前账号的通知配置
     const notificationResponse = await fetch(`${apiBase}/message-notifications/${accountId}`, {
         headers: {
@@ -5985,28 +6046,11 @@ async function configAccountNotification(accountId) {
     document.getElementById('configAccountId').value = accountId;
     document.getElementById('displayAccountId').value = accountId;
 
-    // 填充通知渠道选项
-    const channelSelect = document.getElementById('notificationChannel');
-    channelSelect.innerHTML = '<option value="">请选择通知渠道</option>';
-
-    // 获取当前配置的第一个通知渠道（如果存在）
-    const currentNotification = currentNotifications.length > 0 ? currentNotifications[0] : null;
-
-    channels.forEach(channel => {
-        if (channel.enabled) {
-        const option = document.createElement('option');
-        option.value = channel.id;
-        option.textContent = `${channel.name} (${channel.config})`;
-        if (currentNotification && currentNotification.channel_id === channel.id) {
-            option.selected = true;
-        }
-        channelSelect.appendChild(option);
-        }
-    });
+    renderNotificationChannelBindings(channels, currentNotifications);
 
     // 设置启用状态
     document.getElementById('notificationEnabled').checked =
-        currentNotification ? currentNotification.enabled : true;
+        currentNotifications.length > 0 ? currentNotifications.some(notification => notification.enabled) : true;
 
     // 显示配置模态框
     const modal = new bootstrap.Modal(document.getElementById('configNotificationModal'));
@@ -6047,11 +6091,11 @@ async function deleteAccountNotification(accountId) {
 // 保存账号通知配置
 async function saveAccountNotification() {
     const accountId = document.getElementById('configAccountId').value;
-    const channelId = document.getElementById('notificationChannel').value;
+    const channelIds = getSelectedNotificationChannelIds();
     const enabled = document.getElementById('notificationEnabled').checked;
 
-    if (!channelId) {
-    showToast('请选择通知渠道', 'warning');
+    if (channelIds.length === 0) {
+    showToast('请至少选择一个通知渠道', 'warning');
     return;
     }
 
@@ -6063,7 +6107,7 @@ async function saveAccountNotification() {
         'Content-Type': 'application/json'
         },
         body: JSON.stringify({
-        channel_id: parseInt(channelId),
+        channel_ids: channelIds,
         enabled: enabled
         })
     });

@@ -15,6 +15,27 @@ from typing import List, Tuple, Dict, Optional, Any
 from cryptography.fernet import Fernet, InvalidToken
 from loguru import logger
 
+
+def normalize_message_notification_channel_ids(channel_ids: Optional[List[int]] = None,
+                                               channel_id: Optional[int] = None) -> List[int]:
+    """归一化消息通知渠道ID列表，兼容单选与多选提交。"""
+    normalized_ids = []
+    seen_ids = set()
+
+    for current_channel_id in [channel_id, *(channel_ids or [])]:
+        if current_channel_id is None:
+            continue
+
+        normalized_channel_id = int(current_channel_id)
+        if normalized_channel_id <= 0 or normalized_channel_id in seen_ids:
+            continue
+
+        seen_ids.add(normalized_channel_id)
+        normalized_ids.append(normalized_channel_id)
+
+    return normalized_ids
+
+
 class DBManager:
     """SQLite数据库管理，持久化存储Cookie和关键字"""
     
@@ -3228,6 +3249,34 @@ Cookie数量: {cookie_count}
                 return True
             except Exception as e:
                 logger.error(f"设置消息通知失败: {e}")
+                self.conn.rollback()
+                return False
+
+    def replace_account_notifications(self, cookie_id: str, channel_ids: List[int], enabled: bool = True) -> bool:
+        """按账号整体替换消息通知绑定渠道。"""
+        normalized_channel_ids = normalize_message_notification_channel_ids(channel_ids=channel_ids)
+
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, "DELETE FROM message_notifications WHERE cookie_id = ?", (cookie_id,))
+
+                if normalized_channel_ids:
+                    rows = [(cookie_id, channel_id, enabled) for channel_id in normalized_channel_ids]
+                    self._executemany_sql(
+                        cursor,
+                        '''
+                        INSERT INTO message_notifications (cookie_id, channel_id, enabled)
+                        VALUES (?, ?, ?)
+                        ''',
+                        rows
+                    )
+
+                self.conn.commit()
+                logger.debug(f"替换账号消息通知绑定: {cookie_id} -> {normalized_channel_ids}")
+                return True
+            except Exception as e:
+                logger.error(f"替换账号消息通知绑定失败: {e}")
                 self.conn.rollback()
                 return False
 

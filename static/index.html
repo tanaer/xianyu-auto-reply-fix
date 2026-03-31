@@ -3160,11 +3160,11 @@
               <input type="text" class="form-control" id="displayAccountId" readonly>
             </div>
             <div class="mb-3">
-              <label for="notificationChannel" class="form-label">选择通知渠道 <span class="text-danger">*</span></label>
-              <select class="form-select" id="notificationChannel" required>
-                <option value="">请选择通知渠道</option>
-              </select>
-              <small class="form-text text-muted">选择要接收此账号消息通知的渠道</small>
+              <label class="form-label">绑定通知渠道 <span class="text-danger">*</span></label>
+              <div id="notificationChannelsContainer" class="border rounded p-3 bg-body-tertiary">
+                <div class="text-muted small">正在加载通知渠道...</div>
+              </div>
+              <small class="form-text text-muted">可为同一账号绑定多个通知渠道，保存时会同步覆盖当前绑定关系</small>
             </div>
             <div class="mb-3">
               <div class="form-check">
